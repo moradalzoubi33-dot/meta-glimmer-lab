@@ -1,0 +1,88 @@
+name: Glimmer 1.5 isolated smoke test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/glimmer-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  glimmer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download pinned CPU runtime and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          df -h .
+          mkdir -p /tmp/glimmer-runtime
+          curl -fL --retry 2 https://github.com/ggml-org/llama.cpp/releases/download/b13489/llama-b13489-bin-ubuntu-x64.tar.gz -o /tmp/glimmer-runtime/bin.tar.gz
+          tar -xzf /tmp/glimmer-runtime/bin.tar.gz -C /tmp/glimmer-runtime
+          rm /tmp/glimmer-runtime/bin.tar.gz
+          curl -fL --retry 2 https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf -o /tmp/glimmer.gguf
+          test "$(stat -c%s /tmp/glimmer.gguf)" = "10740580128"
+          echo MODEL_DOWNLOAD_OK
+      - name: Run model and repair synthetic repository code
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER="$(find /tmp/glimmer-runtime -type f -name llama-server -print -quit)"
+          test -n "$SERVER"
+          export LD_LIBRARY_PATH="$(dirname "$SERVER"):${LD_LIBRARY_PATH:-}"
+          "$SERVER" -m /tmp/glimmer.gguf --host 127.0.0.1 --port 8080 --alias glimmer -c 2048 -t 4 -ngl 0 --jinja > /tmp/glimmer-server.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; tail -60 /tmp/glimmer-server.log' EXIT
+          for i in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then break; fi
+            kill -0 "$PID"
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health
+          echo MODEL_LOADED_OK
+          python - <<'PY'
+          import ast, json, urllib.request, runpy, math, time
+          from pathlib import Path
+          p = Path('fixture.py')
+          source = p.read_text()
+          before = runpy.run_path(str(p))['total_with_tax']
+          assert not math.isclose(before(100, 5), 105)
+          request = {
+              'model': 'glimmer',
+              'messages': [
+                  {'role': 'system', 'content': 'You are a coding assistant. Repair the given Python function by calling apply_fix exactly once. Supply only a Python arithmetic expression for the return value. The only variables allowed are amount and percent.'},
+                  {'role': 'user', 'content': 'Percent is a percentage, not a fraction. With amount=100 and percent=5, the function must return 105. Fix this repository file:\n' + source}
+              ],
+              'tools': [{'type': 'function', 'function': {'name': 'apply_fix', 'description': 'Replace the return expression in fixture.py', 'parameters': {'type': 'object', 'properties': {'expression': {'type': 'string'}}, 'required': ['expression'], 'additionalProperties': False}}}],
+              'tool_choice': 'auto',
+              'temperature': 0,
+              'max_tokens': 768,
+              'chat_template_kwargs': {'reasoning_effort': 'low'}
+          }
+          start = time.monotonic()
+          req = urllib.request.Request('http://127.0.0.1:8080/v1/chat/completions', data=json.dumps(request).encode(), headers={'Content-Type': 'application/json'})
+          with urllib.request.urlopen(req, timeout=1200) as res:
+              result = json.load(res)
+          print('MODEL_RESPONSE_SECONDS', round(time.monotonic() - start, 2))
+          print('MODEL_USAGE', result.get('usage'))
+          message = result['choices'][0]['message']
+          calls = message.get('tool_calls') or []
+          assert len(calls) == 1 and calls[0]['function']['name'] == 'apply_fix', 'No valid model tool call'
+          expr = json.loads(calls[0]['function']['arguments'])['expression']
+          tree = ast.parse(expr, mode='eval')
+          allowed = (ast.Expression, ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.UnaryOp, ast.USub, ast.UAdd, ast.Name, ast.Load, ast.Constant)
+          assert all(isinstance(n, allowed) for n in ast.walk(tree)), 'Unsafe expression rejected'
+          assert all(n.id in {'amount', 'percent'} for n in ast.walk(tree) if isinstance(n, ast.Name))
+          assert all(type(n.value) in (int, float) for n in ast.walk(tree) if isinstance(n, ast.Constant))
+          print('TOOL_CALL_OK', expr)
+          p.write_text('def total_with_tax(amount, percent):\n    return ' + expr + '\n')
+          fn = runpy.run_path(str(p))['total_with_tax']
+          for amount, percent, expected in [(100,5,105),(80,25,100),(11,0,11),(10,10,11),(20,50,30)]:
+              assert math.isclose(fn(amount, percent), expected, rel_tol=1e-9), (amount, percent, expected)
+          print('SMOKE_PASS: 5/5 synthetic tests')
+          PY
+          git diff -- fixture.py
