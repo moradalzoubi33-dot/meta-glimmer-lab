@@ -1,0 +1,100 @@
+name: Glimmer 1.5 isolated TypeScript test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/glimmer-typescript.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  glimmer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download pinned CPU runtime and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          df -h .
+          mkdir -p /tmp/glimmer-runtime
+          curl -fL --retry 2 https://github.com/ggml-org/llama.cpp/releases/download/b13489/llama-b13489-bin-ubuntu-x64.tar.gz -o /tmp/glimmer-runtime/bin.tar.gz
+          tar -xzf /tmp/glimmer-runtime/bin.tar.gz -C /tmp/glimmer-runtime
+          rm /tmp/glimmer-runtime/bin.tar.gz
+          curl -fL --retry 2 https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf -o /tmp/glimmer.gguf
+          test "$(stat -c%s /tmp/glimmer.gguf)" = "10740580128"
+          echo MODEL_DOWNLOAD_OK
+      - name: Run model and repair synthetic TypeScript entitlement
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER="$(find /tmp/glimmer-runtime -type f -name llama-server -print -quit)"
+          test -n "$SERVER"
+          export LD_LIBRARY_PATH="$(dirname "$SERVER"):${LD_LIBRARY_PATH:-}"
+          "$SERVER" -m /tmp/glimmer.gguf --host 127.0.0.1 --port 8080 --alias glimmer -c 2048 -t 4 -ngl 0 --jinja > /tmp/glimmer-server.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; tail -60 /tmp/glimmer-server.log' EXIT
+          for i in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then break; fi
+            kill -0 "$PID"
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/health
+          echo MODEL_LOADED_OK
+          cat > /tmp/glimmer-ts-test.cjs <<'JS'
+          const { canUseRadar } = require('/tmp/glimmer-ts-build/fixture.js');
+          const cases = [
+            ['basic', 110, 100, false], ['pro', 110, 100, false],
+            ['pro_max', 110, 100, true], ['pro_max', 90, 100, false],
+            ['pro_max', 100, 100, false], ['pro_max', null, 100, false],
+            ['basic', null, 100, false], ['pro', 90, 100, false],
+          ];
+          const failed = cases.filter(([p,e,n,want]) => canUseRadar(p,e,n) !== want);
+          if (process.argv[2] === 'before') {
+            if (!failed.length) throw new Error('Baseline unexpectedly passed');
+            console.log('BASELINE_BUG_CONFIRMED', failed.length);
+          } else {
+            if (failed.length) throw new Error(JSON.stringify(failed));
+            console.log('TYPESCRIPT_PASS: 8/8 synthetic entitlement cases');
+          }
+          JS
+          npx --yes --package typescript@5.9.3 tsc --strict --target ES2020 --module commonjs --outDir /tmp/glimmer-ts-build fixture.ts
+          node /tmp/glimmer-ts-test.cjs before
+          python - <<'PY'
+          import json, urllib.request, re, time
+          from pathlib import Path
+          p = Path('fixture.ts')
+          source = p.read_text()
+          request = {
+              'model': 'glimmer',
+              'messages': [
+                  {'role': 'system', 'content': 'You are a TypeScript coding assistant. Repair the function by calling apply_fix exactly once. Supply only a TypeScript boolean expression for its return value, using plan, expiresAt and now.'},
+                  {'role': 'user', 'content': 'Radar is exclusive to Pro Max users with an unexpired subscription. Null expiry means inactive. At the exact expiry time, access must already be denied. Correct this synthetic repository file:\n' + source}
+              ],
+              'tools': [{'type': 'function', 'function': {'name': 'apply_fix', 'description': 'Replace the return expression in fixture.ts', 'parameters': {'type': 'object', 'properties': {'expression': {'type': 'string'}}, 'required': ['expression'], 'additionalProperties': False}}}],
+              'tool_choice': 'auto',
+              'temperature': 0,
+              'max_tokens': 768,
+              'chat_template_kwargs': {'reasoning_effort': 'low'}
+          }
+          start = time.monotonic()
+          req = urllib.request.Request('http://127.0.0.1:8080/v1/chat/completions', data=json.dumps(request).encode(), headers={'Content-Type': 'application/json'})
+          with urllib.request.urlopen(req, timeout=1200) as res:
+              result = json.load(res)
+          print('MODEL_RESPONSE_SECONDS', round(time.monotonic() - start, 2))
+          print('MODEL_USAGE', result.get('usage'))
+          calls = result['choices'][0]['message'].get('tool_calls') or []
+          assert len(calls) == 1 and calls[0]['function']['name'] == 'apply_fix', 'No valid model tool call'
+          expr = json.loads(calls[0]['function']['arguments'])['expression'].strip()
+          assert len(expr) <= 300 and re.fullmatch(r"""(?:plan\b|expiresAt\b|now\b|null\b|true\b|false\b|"pro_max"|'pro_max'|===|!==|&&|\|\||>=|<=|>|<|!|\(|\)|[ \t])+""", expr), 'Unsafe or unsupported expression'
+          print('TOOL_CALL_OK', expr)
+          patched, count = re.subn(r'(?m)^  return [^\n]+;$', lambda m: '  return ' + expr + ';', source)
+          assert count == 1 and patched != source
+          p.write_text(patched)
+          PY
+          npx --yes --package typescript@5.9.3 tsc --strict --target ES2020 --module commonjs --outDir /tmp/glimmer-ts-build fixture.ts
+          node /tmp/glimmer-ts-test.cjs after
+          git diff -- fixture.ts
